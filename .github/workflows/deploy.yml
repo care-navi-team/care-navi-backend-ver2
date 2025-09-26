@@ -1,0 +1,133 @@
+name: Deploy to AWS EC2
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '18'
+
+    - name: Install dependencies
+      run: npm ci
+
+    - name: Run tests
+      run: |
+        # 테스트가 있다면 실행
+        # npm test
+        echo "Tests would run here"
+
+    - name: Build project
+      run: npm run build
+
+    - name: Deploy to EC2
+      env:
+        HOST: ${{ secrets.EC2_HOST }}
+        USERNAME: ${{ secrets.EC2_USERNAME }}
+        KEY: ${{ secrets.EC2_SSH_KEY }}
+        PORT: ${{ secrets.EC2_PORT }}
+      run: |
+        echo "$KEY" > private_key.pem
+        chmod 600 private_key.pem
+
+        # 빌드된 파일 압축
+        tar -czf deploy.tar.gz \
+          dist \
+          package*.json \
+          prisma \
+          .env.example \
+          scripts
+
+        # EC2로 파일 전송
+        scp -o StrictHostKeyChecking=no -i private_key.pem -P ${PORT:-22} \
+          deploy.tar.gz ${USERNAME}@${HOST}:~/
+
+        # EC2에서 배포 스크립트 실행
+        ssh -o StrictHostKeyChecking=no -i private_key.pem -p ${PORT:-22} ${USERNAME}@${HOST} << 'EOF'
+          # 백업 디렉토리 생성
+          mkdir -p ~/backups
+
+          # 현재 버전 백업
+          if [ -d ~/care-navi2 ]; then
+            tar -czf ~/backups/backup-$(date +%Y%m%d-%H%M%S).tar.gz ~/care-navi2
+          fi
+
+          # 애플리케이션 디렉토리 생성
+          mkdir -p ~/care-navi2
+
+          # 새 버전 압축 해제
+          tar -xzf ~/deploy.tar.gz -C ~/care-navi2
+
+          # 디렉토리 이동
+          cd ~/care-navi2
+
+          # 의존성 설치 (production만)
+          npm ci --only=production
+
+          # Prisma 클라이언트 생성
+          npx prisma generate
+
+          # 데이터베이스 마이그레이션 (필요시)
+          # npx prisma db push
+
+          # PM2로 애플리케이션 재시작
+          pm2 restart care-navi2 || pm2 start dist/app.js --name care-navi2
+
+          # PM2 설정 저장
+          pm2 save
+
+          # 헬스체크
+          sleep 5
+          curl -f http://localhost:3000/health || exit 1
+
+          echo "Deployment completed successfully!"
+
+          # 정리
+          rm -f ~/deploy.tar.gz
+        EOF
+
+        # 로컬 정리
+        rm -f private_key.pem deploy.tar.gz
+
+    - name: Health Check
+      if: success()
+      run: |
+        echo "Deployment successful!"
+        # Slack이나 Discord 알림을 보낼 수 있습니다
+
+    - name: Rollback on failure
+      if: failure()
+      env:
+        HOST: ${{ secrets.EC2_HOST }}
+        USERNAME: ${{ secrets.EC2_USERNAME }}
+        KEY: ${{ secrets.EC2_SSH_KEY }}
+        PORT: ${{ secrets.EC2_PORT }}
+      run: |
+        echo "$KEY" > private_key.pem
+        chmod 600 private_key.pem
+
+        ssh -o StrictHostKeyChecking=no -i private_key.pem -p ${PORT:-22} ${USERNAME}@${HOST} << 'EOF'
+          # 가장 최근 백업으로 롤백
+          LATEST_BACKUP=$(ls -t ~/backups/backup-*.tar.gz | head -1)
+          if [ -n "$LATEST_BACKUP" ]; then
+            echo "Rolling back to $LATEST_BACKUP"
+            tar -xzf "$LATEST_BACKUP" -C ~/
+            cd ~/care-navi2
+            pm2 restart care-navi2
+            echo "Rollback completed"
+          else
+            echo "No backup found for rollback"
+          fi
+        EOF
+
+        rm -f private_key.pem

@@ -1,0 +1,14 @@
+node_modules
+npm-debug.log
+dist
+.env
+.env.local
+.git
+.gitignore
+README.md
+.nyc_output
+coverage
+.nyc_output
+uploads
+.DS_Store
+*.log
